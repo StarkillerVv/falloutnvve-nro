@@ -1,0 +1,4 @@
+build/
+*.elf
+tests/host/obj/
+tests/host/run_tests
