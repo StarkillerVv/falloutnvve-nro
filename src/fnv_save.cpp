@@ -9,6 +9,8 @@
 #include "fnv_save.h"
 
 #include <algorithm>
+#include <cctype>
+#include <cstdio>
 #include <cstring>
 
 #include "itemdb.inc"
@@ -162,6 +164,106 @@ const uint8_t kHdrPat[18] = {0x7C, 0x0D, 0x00, 0x7C, 'F', 'a', 'l', 'l',
                              'm',  0x7C};
 const uint8_t kStatPat[6] = {0x7C, 0xF4, 0x0F, 0x49, 0x40, 0x7C};
 
+// ---------------------------------------------------------------------------
+// Item database lookup, mirroring the web port's fnv-inventory.js
+// (Database.cs): entries are scanned in stored order; the DLC groups
+// have their FormID number remapped by the load order before matching,
+// and a lookup hits the first entry whose number CONTAINS the FormID's
+// 8-digit hex string.
+// ---------------------------------------------------------------------------
+
+// Group indices match itemdb.inc (Database.cs load order).
+constexpr int kDbGroupCount = 9;
+// The load-order plugin that drives each DLC group's prefix remap, or
+// nullptr for groups that are never remapped.
+const char* const kDlcPluginForGroup[kDbGroupCount] = {
+    nullptr,              // falloutnv
+    "LonesomeRoad.esm",   // lonesomeroad
+    "OldWorldBlues.esm",  // oldworldblues
+    "HonestHearts.esm",   // honesthearts
+    "DeadMoney.esm",      // deadmoney
+    nullptr,              // tribal
+    nullptr,              // classic
+    nullptr,              // caravan
+    nullptr,              // mercenary
+};
+
+std::string fidHexStr(uint32_t fid) {
+    char buf[9];
+    std::snprintf(buf, sizeof(buf), "%08X", (unsigned)fid);
+    return std::string(buf, 8);
+}
+
+// JS String.replaceAll with a string pattern: all non-overlapping
+// occurrences, scanned left to right, replacement text not rescanned.
+std::string replaceAllStr(const std::string& s, const std::string& pat,
+                          const std::string& rep) {
+    if (pat.empty()) return s;
+    std::string out;
+    size_t pos = 0;
+    while (true) {
+        size_t hit = s.find(pat, pos);
+        if (hit == std::string::npos) {
+            out += s.substr(pos);
+            break;
+        }
+        out += s.substr(pos, hit - pos);
+        out += rep;
+        pos = hit + pat.size();
+    }
+    return out;
+}
+
+// Per-group remap prefixes for one load order. The prefix for a DLC
+// group is the string "0" + the index of its plugin in the load
+// order; a later duplicate index wins (the C# loop keeps overwriting).
+// An empty prefix means the group is used unmodified. A null load
+// order applies no remap at all.
+struct DbPrefixes {
+    std::string prefix[kDbGroupCount];
+};
+
+DbPrefixes computeDbPrefixes(const std::vector<std::string>* loadOrder) {
+    DbPrefixes p;
+    if (!loadOrder) return p;
+    for (size_t i = 0; i < loadOrder->size(); i++) {
+        for (int g = 0; g < kDbGroupCount; g++) {
+            if (kDlcPluginForGroup[g] && (*loadOrder)[i] == kDlcPluginForGroup[g])
+                p.prefix[g] = "0" + std::to_string(i);
+        }
+    }
+    return p;
+}
+
+// The stored number string of one database entry, with the DLC prefix
+// remap for the given prefixes applied (the C# String.Replace("01",
+// prefix): every non-overlapping "01" in the key is replaced).
+std::string dbEntryNumber(size_t idx, const DbPrefixes& p) {
+    std::string num = fidHexStr(kItemDbFids[idx]);
+    const std::string& pre = p.prefix[kItemDbGroups[idx]];
+    if (!pre.empty()) num = replaceAllStr(num, "01", pre);
+    return num;
+}
+
+// First database entry whose (remapped) number contains the FormID's
+// hex string, or -1. This is DatabaseClass.get_description / get_type.
+int dbLookupIndex(uint32_t fid, const std::vector<std::string>* loadOrder) {
+    DbPrefixes p = computeDbPrefixes(loadOrder);
+    std::string hex = fidHexStr(fid);
+    for (size_t i = 0; i < kItemDbCount; i++) {
+        if (dbEntryNumber(i, p).find(hex) != std::string::npos) return (int)i;
+    }
+    return -1;
+}
+
+const char* dbEntryType(size_t idx) {
+    return kItemDbTypes[kItemDbTypeIdx[idx]];
+}
+
+const char* dbEntryName(size_t idx) {
+    return kItemDbNamePool + kItemDbNameOffs[idx];
+}
+
 }  // namespace
 
 bool hasRawMagic(const uint8_t* data, size_t size) {
@@ -172,17 +274,9 @@ bool hasRawMagic(const uint8_t* data, size_t size) {
 }
 
 const char* itemName(uint32_t fid) {
-    size_t lo = 0, hi = kItemDbCount;
-    while (lo < hi) {
-        size_t mid = lo + (hi - lo) / 2;
-        if (kItemDbFids[mid] < fid)
-            lo = mid + 1;
-        else
-            hi = mid;
-    }
-    if (lo < kItemDbCount && kItemDbFids[lo] == fid)
-        return kItemDbNamePool + kItemDbNameOffs[lo];
-    return nullptr;
+    int idx = dbLookupIndex(fid, nullptr);
+    if (idx < 0) return nullptr;
+    return dbEntryName((size_t)idx);
 }
 
 // ---------------------------------------------------------------------------
@@ -259,9 +353,12 @@ bool SaveEditor::load(const std::vector<uint8_t>& bytes, std::string& err) {
     int specialStr = pnameLast - 11;
 
     // Step 6: FormID table and player data offset (spec 2.6). F7, F8, F9.
+    // The walked head position is also the File Location Table offset:
+    // its first stored word is formidSize itself.
     int formidSize = 0;
     int32_t identifiers = 0;
     int formidEnd = 0;
+    int tFltOffset = -1;
     {
         int head = loadOffs;
         if (head < 1) {
@@ -295,6 +392,7 @@ bool SaveEditor::load(const std::vector<uint8_t>& bytes, std::string& err) {
             return false;
         }
         formidEnd = (int)end;
+        tFltOffset = head;
         // pdata_offset (head + 0xC) is computed for parity only; the
         // editor never consumes it, so it is not stored.
     }
@@ -411,8 +509,12 @@ bool SaveEditor::load(const std::vector<uint8_t>& bytes, std::string& err) {
         tLevel = readLeI32(buf);
     }
 
-    // Load order scan (spec 1.4), for validation only: the editor does
-    // not store the load sequence. A truncated walk is F8.
+    // Load order scan (spec 1.4). A truncated walk is F8. The region is
+    // an interleaved prefix|name|prefix|name list; every second token
+    // (odd indices) is a plugin name, FalloutNV.esm first. The names
+    // are stored: the insertion flow needs them for the DLC prefix
+    // remap (Database.cs).
+    std::vector<std::string> tLoadOrder;
     {
         if (loadOffs < 1) {
             err = "FalloutNV.esm load-order anchor not found";
@@ -429,6 +531,17 @@ bool SaveEditor::load(const std::vector<uint8_t>& bytes, std::string& err) {
             if (d[x] == 0x7C) count++;
             x++;
         }
+        std::vector<std::string> parts;
+        int segStart = loadOffs + 1;
+        for (int i = loadOffs + 1; i <= x; i++) {
+            if (i == x || d[i] == 0x7C) {
+                parts.emplace_back((const char*)d.data() + segStart,
+                                   (size_t)(i - segStart));
+                segStart = i + 1;
+            }
+        }
+        for (size_t i = 1; i < parts.size(); i += 2)
+            tLoadOrder.push_back(parts[i]);
     }
 
     // Decode the stat fields (spec 7).
@@ -448,6 +561,9 @@ bool SaveEditor::load(const std::vector<uint8_t>& bytes, std::string& err) {
     std::vector<InvItem> tInventory;
     bool tInvOk = false;
     std::string tInvErr;
+    std::vector<uint32_t> tFormidTable;
+    int tInvFirst = -1;
+    int tInvEnd = -1;
     {
         // FormID table, with the C# off-by-one replicated (INVENTORY
         // 2.2): entry x is read at formidSize + x * 4, so entry 0 is
@@ -457,6 +573,7 @@ bool SaveEditor::load(const std::vector<uint8_t>& bytes, std::string& err) {
         for (int32_t i = 0; i < identifiers; i++) {
             fidArr.push_back(readLeI32(d.data() + formidSize + (size_t)i * 4));
         }
+        tFormidTable.assign(fidArr.begin(), fidArr.end());
 
         // fid_array(), Pip-Boy branch hardcoded (spec 5).
         int idx = 0;
@@ -529,6 +646,8 @@ bool SaveEditor::load(const std::vector<uint8_t>& bytes, std::string& err) {
                                 continue;
                             InvItem item{};
                             item.fid = (uint32_t)fidArr[sid];
+                            item.sid = sid;
+                            item.recordLength = (size_t)recLen;
                             bool hasQty = true;
                             for (int q = 5; q < 9; q++) {
                                 if (rec[q] == 0x7C) hasQty = false;
@@ -554,6 +673,8 @@ bool SaveEditor::load(const std::vector<uint8_t>& bytes, std::string& err) {
                             tInventory.push_back(item);
                         }
                         tInvOk = true;
+                        tInvFirst = pinvFitem;
+                        tInvEnd = pinvEitem;
                     }
                 }
             }
@@ -607,6 +728,11 @@ bool SaveEditor::load(const std::vector<uint8_t>& bytes, std::string& err) {
     inventory_ = tInventory;
     inventoryOk_ = tInvOk;
     inventoryError_ = tInvErr;
+    loadOrder_ = tLoadOrder;
+    formidTable_ = tFormidTable;
+    fltOffset_ = tFltOffset;
+    invFirstItem_ = tInvFirst;
+    invEndItem_ = tInvEnd;
     loaded_ = true;
     err.clear();
     return true;
@@ -621,6 +747,26 @@ bool SaveEditor::inventoryOk() const { return inventoryOk_; }
 std::string SaveEditor::inventoryError() const { return inventoryError_; }
 
 bool SaveEditor::specialLocked() const { return specialLocked_; }
+
+const std::vector<std::string>& SaveEditor::loadOrder() const {
+    return loadOrder_;
+}
+
+const std::vector<uint32_t>& SaveEditor::formidTable() const {
+    return formidTable_;
+}
+
+size_t SaveEditor::fltOffset() const {
+    return fltOffset_ < 0 ? 0 : (size_t)fltOffset_;
+}
+
+size_t SaveEditor::inventoryFirstItem() const {
+    return invFirstItem_ < 0 ? 0 : (size_t)invFirstItem_;
+}
+
+size_t SaveEditor::inventoryEndItem() const {
+    return invEndItem_ < 0 ? 0 : (size_t)invEndItem_;
+}
 
 // ---------------------------------------------------------------------------
 // applyEdits(): the save_file write set of spec section 4, in order.
@@ -700,6 +846,549 @@ void SaveEditor::setItemCondition(size_t index, float value) {
         return;
     writeLeF32(bytes_.data() + off, value);
     item.condition = value;
+}
+
+// ---------------------------------------------------------------------------
+// True item insertion. Mirrors the web editor's insertItem and
+// FNVCore.inspectStructure: inserting a record grows the file, so the
+// stored values that point past the inventory move with it. The
+// adjustment set is the File Location Table offsets for formIDArray,
+// history and globalData2, plus the stored data length of the change
+// form that contains the inventory (the player form), each grown by
+// the record length. No FormID table entry is ever added.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// The template is an existing simple consumable record the new record
+// can be cloned from: resolved type ALCH, exactly 11 bytes, with a
+// real quantity field and no condition. The LAST such record at or
+// before the insertion point wins.
+const InvItem* findTemplate(const SaveEditor& ed) {
+    const InvItem* best = nullptr;
+    const size_t insertionPoint = ed.inventoryEndItem();
+    for (const InvItem& item : ed.inventory()) {
+        int idx = dbLookupIndex(item.fid, &ed.loadOrder());
+        if (idx < 0 || std::strcmp(dbEntryType((size_t)idx), "ALCH") != 0)
+            continue;
+        if (item.recordLength != 11) continue;
+        if (item.qty == -1) continue;
+        if (item.hasCondition) continue;
+        if (item.recordOffset + item.recordLength > insertionPoint) continue;
+        best = &item;
+    }
+    return best;
+}
+
+struct ChangeFormInfo {
+    size_t index = 0;
+    size_t offset = 0;
+    int lengthSelector = 0;
+    size_t lengthFieldOffset = 0;
+    int lengthFieldSize = 0;
+    uint32_t dataLength = 0;
+    size_t dataStart = 0;
+    size_t dataEnd = 0;
+};
+
+struct StructureInfo {
+    uint32_t flt[8] = {};
+    std::vector<ChangeFormInfo> forms;
+    size_t walkEnd = 0;
+    size_t playerFormIndex = 0;
+};
+
+uint32_t readLeU32(const uint8_t* p) { return (uint32_t)readLeI32(p); }
+
+uint32_t readLengthField(const uint8_t* p, int size) {
+    if (size == 1) return p[0];
+    if (size == 2) return (uint32_t)p[0] | ((uint32_t)p[1] << 8);
+    return readLeU32(p);
+}
+
+void writeLengthField(uint8_t* p, int size, uint32_t value) {
+    if (size == 1) {
+        p[0] = (uint8_t)(value & 0xFF);
+        return;
+    }
+    if (size == 2) {
+        p[0] = (uint8_t)(value & 0xFF);
+        p[1] = (uint8_t)((value >> 8) & 0xFF);
+        return;
+    }
+    writeLeI32(p, (int32_t)value);
+}
+
+// The game-side structure walk of FNVCore.inspectStructure: read the
+// File Location Table at fltOffset, walk every change form from the
+// stored changeForms offset, require the walk to land byte-exact on
+// the stored globalData2 offset, and find the unique change form
+// whose data contains the inventory slice [firstItem, endItem).
+bool inspectStructure(const std::vector<uint8_t>& data, size_t fltOffset,
+                      size_t firstItem, size_t endItem, StructureInfo& out,
+                      std::string& err) {
+    const size_t len = data.size();
+    if (fltOffset + 32 > len) {
+        err = "truncated file, File Location Table runs past end of file";
+        return false;
+    }
+    for (int i = 0; i < 8; i++)
+        out.flt[i] = readLeU32(data.data() + fltOffset + (size_t)i * 4);
+    const uint32_t changeForms = out.flt[3];
+    const uint32_t globalData2 = out.flt[4];
+    const uint32_t changeFormCount = out.flt[7];
+
+    out.forms.clear();
+    size_t pos = changeForms;
+    for (uint32_t i = 0; i < changeFormCount; i++) {
+        const size_t offset = pos;
+        // Header minimum: RefID 3, flags 4, type 1, version 1, length 1.
+        if (offset + 10 > len) {
+            err = "truncated file, change form header runs past end of file";
+            return false;
+        }
+        const uint8_t typeByte = data[offset + 7];
+        const int lengthSelector = typeByte >> 6;
+        if (lengthSelector == 3) {
+            err = "invalid length selector 3 in a change form";
+            return false;
+        }
+        const int lengthFieldSize = (lengthSelector == 0)  ? 1
+                                    : (lengthSelector == 1) ? 2
+                                                            : 4;
+        ChangeFormInfo form;
+        form.index = i;
+        form.offset = offset;
+        form.lengthSelector = lengthSelector;
+        form.lengthFieldOffset = offset + 9;
+        form.lengthFieldSize = lengthFieldSize;
+        if (form.lengthFieldOffset + (size_t)lengthFieldSize > len) {
+            err = "truncated file, change form length field runs past end "
+                  "of file";
+            return false;
+        }
+        form.dataLength =
+            readLengthField(data.data() + form.lengthFieldOffset, lengthFieldSize);
+        form.dataStart = form.lengthFieldOffset + (size_t)lengthFieldSize;
+        form.dataEnd = form.dataStart + form.dataLength;
+        if (form.dataEnd > len) {
+            err = "truncated file, change form data runs past end of file";
+            return false;
+        }
+        out.forms.push_back(form);
+        pos = form.dataEnd;
+    }
+    out.walkEnd = pos;
+    if (out.walkEnd != globalData2) {
+        err = "change form walk does not end at the Global Data Table 2 "
+              "offset";
+        return false;
+    }
+
+    size_t containing = 0;
+    size_t containingIndex = 0;
+    for (const ChangeFormInfo& form : out.forms) {
+        if (form.dataStart <= firstItem && endItem <= form.dataEnd) {
+            containing++;
+            containingIndex = form.index;
+        }
+    }
+    if (containing == 0) {
+        err = "no change form contains the inventory slice";
+        return false;
+    }
+    if (containing > 1) {
+        err = "ambiguous change form for the inventory slice";
+        return false;
+    }
+    out.playerFormIndex = containingIndex;
+    return true;
+}
+
+bool isHex8(const std::string& s) {
+    if (s.size() != 8) return false;
+    for (char c : s) {
+        const bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+                        (c >= 'A' && c <= 'F');
+        if (!ok) return false;
+    }
+    return true;
+}
+
+bool f32BitsEq(float a, float b) {
+    uint32_t x, y;
+    std::memcpy(&x, &a, 4);
+    std::memcpy(&y, &b, 4);
+    return x == y;
+}
+
+}  // namespace
+
+std::vector<InsertableItem> SaveEditor::insertableItems() const {
+    std::vector<InsertableItem> out;
+    if (!loaded_ || !inventoryOk_) return out;
+    if (!findTemplate(*this)) return out;
+
+    DbPrefixes prefixes = computeDbPrefixes(&loadOrder_);
+    std::vector<uint32_t> seen;
+    for (size_t i = 0; i < kItemDbCount; i++) {
+        if (std::strcmp(dbEntryType(i), "ALCH") != 0) continue;
+        std::string num = dbEntryNumber(i, prefixes);
+        if (!isHex8(num)) continue;
+        uint32_t fid = (uint32_t)std::stoul(num, nullptr, 16);
+        bool dup = false;
+        for (uint32_t s : seen)
+            if (s == fid) dup = true;
+        if (dup) continue;
+        int sid = -1;
+        for (size_t s = 1; s < formidTable_.size(); s++) {
+            if (formidTable_[s] == fid) {
+                sid = (int)s;
+                break;
+            }
+        }
+        if (sid <= 0) continue;
+        const uint8_t b0 = (uint8_t)((sid >> 16) & 0xFF);
+        const uint8_t b1 = (uint8_t)((sid >> 8) & 0xFF);
+        const uint8_t b2 = (uint8_t)(sid & 0xFF);
+        if (b0 == 0x7C || b1 == 0x7C || b2 == 0x7C) continue;
+        bool exists = false;
+        for (const InvItem& item : inventory_)
+            if (item.fid == fid) exists = true;
+        if (exists) continue;
+        const char* name = dbEntryName(i);
+        if (!name[0] || std::strcmp(name, "UNKNOWN") == 0) continue;
+        seen.push_back(fid);
+        InsertableItem entry;
+        entry.fid = fid;
+        entry.sid = sid;
+        entry.name = name;
+        out.push_back(entry);
+    }
+    std::sort(out.begin(), out.end(),
+              [](const InsertableItem& a, const InsertableItem& b) {
+                  std::string an = a.name, bn = b.name;
+                  for (char& c : an) c = (char)std::tolower((unsigned char)c);
+                  for (char& c : bn) c = (char)std::tolower((unsigned char)c);
+                  if (an != bn) return an < bn;
+                  return a.fid < b.fid;
+              });
+    return out;
+}
+
+std::string SaveEditor::insertableItemsNote() const {
+    if (!loaded_) return "No save is loaded.";
+    if (!inventoryOk_)
+        return "Inventory could not be read: " + inventoryError_;
+    if (!findTemplate(*this))
+        return "No usable template record: adding an item needs an "
+               "existing simple consumable record (11 bytes, with a "
+               "quantity and no condition) in the inventory to clone.";
+    if (insertableItems().empty())
+        return "No eligible items: only simple consumables (ALCH) "
+               "already registered in this save and not already in the "
+               "inventory can be added.";
+    return "";
+}
+
+bool SaveEditor::insertItem(uint32_t fid, std::string& err) {
+    if (!loaded_) {
+        err = "no save is loaded";
+        return false;
+    }
+
+    // Re-parse from the current bytes so eligibility and every offset
+    // are recomputed from scratch (the web insertItem does the same).
+    SaveEditor before;
+    if (!before.load(bytes_, err)) {
+        err = "insertion aborted, the current save no longer parses: " + err;
+        return false;
+    }
+    if (!before.inventoryOk()) {
+        err = "insertion aborted: " + before.inventoryError();
+        return false;
+    }
+    const std::vector<uint8_t>& beforeBytes = before.bytes();
+
+    std::vector<InsertableItem> eligible = before.insertableItems();
+    const InsertableItem* chosen = nullptr;
+    for (const InsertableItem& e : eligible)
+        if (e.fid == fid) chosen = &e;
+    if (!chosen) {
+        err = "item is not eligible for insertion (it must be a simple "
+              "consumable already registered in this save, not already "
+              "in the inventory, with no 0x7C byte in its SID and a "
+              "usable template record)";
+        return false;
+    }
+    const int32_t sid = chosen->sid;
+
+    const size_t insertionPoint = before.inventoryEndItem();
+    const InvItem* templateItem = findTemplate(before);
+    if (!templateItem) {
+        err = "no usable template record (a simple 11 byte ALCH record "
+              "is required)";
+        return false;
+    }
+    const int N = (int)templateItem->recordLength;
+    if (N != 11) {
+        err = "template record length is not 11";
+        return false;
+    }
+
+    // Clone the template record, then replace the SID and the quantity.
+    // Byte 10 (the extra byte) and the frame bytes come from the
+    // template.
+    std::vector<uint8_t> record(
+        beforeBytes.begin() + (ptrdiff_t)templateItem->recordOffset,
+        beforeBytes.begin() + (ptrdiff_t)(templateItem->recordOffset + (size_t)N));
+    record[1] = (uint8_t)((sid >> 16) & 0xFF);
+    record[2] = (uint8_t)((sid >> 8) & 0xFF);
+    record[3] = (uint8_t)(sid & 0xFF);
+    writeLeI32(record.data() + 5, 1);
+
+    if (record[0] != 0x7C || record[4] != 0x7C || record[9] != 0x7C) {
+        err = "new record framing is invalid (bytes 0, 4 and 9 must be "
+              "0x7C)";
+        return false;
+    }
+    for (int b = 1; b <= 3; b++) {
+        if (record[b] == 0x7C) {
+            err = "SID contains a 0x7C byte";
+            return false;
+        }
+    }
+    for (int b = 5; b <= 8; b++) {
+        if (record[b] == 0x7C) {
+            err = "quantity contains a 0x7C byte";
+            return false;
+        }
+    }
+
+    StructureInfo st;
+    if (!inspectStructure(beforeBytes, before.fltOffset(),
+                          before.inventoryFirstItem(),
+                          before.inventoryEndItem(), st, err)) {
+        err = "insertion aborted: " + err;
+        return false;
+    }
+    if (!(st.flt[0] > insertionPoint) || !(st.flt[1] > insertionPoint) ||
+        !(st.flt[4] > insertionPoint)) {
+        err = "a File Location Table offset that must move is not after "
+              "the insertion point";
+        return false;
+    }
+    const ChangeFormInfo& pf = st.forms[st.playerFormIndex];
+    const uint32_t newLen = pf.dataLength + (uint32_t)N;
+    const uint32_t lenLimit = pf.lengthSelector == 0   ? 255u
+                              : pf.lengthSelector == 1 ? 65535u
+                                                       : 0xFFFFFFFFu;
+    if (newLen > lenLimit) {
+        err = "player form length does not fit its existing length field "
+              "width";
+        return false;
+    }
+
+    // Splice the record in at the insertion point.
+    std::vector<uint8_t> mutated;
+    mutated.reserve(beforeBytes.size() + (size_t)N);
+    mutated.insert(mutated.end(), beforeBytes.begin(),
+                   beforeBytes.begin() + (ptrdiff_t)insertionPoint);
+    mutated.insert(mutated.end(), record.begin(), record.end());
+    mutated.insert(mutated.end(),
+                   beforeBytes.begin() + (ptrdiff_t)insertionPoint,
+                   beforeBytes.end());
+
+    // Ledger: the three FLT offsets past the insertion point, and the
+    // player form stored length, all at their original file offsets.
+    const size_t fltOffset = before.fltOffset();
+    writeLeI32(mutated.data() + fltOffset + 0, (int32_t)(st.flt[0] + (uint32_t)N));
+    writeLeI32(mutated.data() + fltOffset + 4, (int32_t)(st.flt[1] + (uint32_t)N));
+    writeLeI32(mutated.data() + fltOffset + 16, (int32_t)(st.flt[4] + (uint32_t)N));
+    writeLengthField(mutated.data() + pf.lengthFieldOffset, pf.lengthFieldSize,
+                     newLen);
+
+    // Verification gate. Every check must pass or nothing is committed.
+
+    // (a) Length grew by exactly the record length.
+    if (mutated.size() != beforeBytes.size() + (size_t)N) {
+        err = "verification failed, mutated length is not the original "
+              "length plus the record length";
+        return false;
+    }
+
+    // (b) Byte-diff discipline: the suffix is the original suffix
+    // shifted by N, and the prefix is unchanged except in the allowed
+    // ledger ranges.
+    if (!std::equal(mutated.begin() + (ptrdiff_t)(insertionPoint + (size_t)N),
+                    mutated.end(),
+                    beforeBytes.begin() + (ptrdiff_t)insertionPoint)) {
+        err = "verification failed, bytes after the insertion point changed";
+        return false;
+    }
+    {
+        const size_t allowed[4][2] = {
+            {fltOffset + 0, fltOffset + 4},
+            {fltOffset + 4, fltOffset + 8},
+            {fltOffset + 16, fltOffset + 20},
+            {pf.lengthFieldOffset, pf.lengthFieldOffset + (size_t)pf.lengthFieldSize},
+        };
+        for (size_t p = 0; p < insertionPoint; p++) {
+            if (mutated[p] == beforeBytes[p]) continue;
+            bool inAllowed = false;
+            for (const auto& range : allowed)
+                if (p >= range[0] && p < range[1]) inAllowed = true;
+            if (!inAllowed) {
+                err = "verification failed, unexpected byte change before "
+                      "the insertion point";
+                return false;
+            }
+        }
+    }
+
+    // (c) Ledger read-back from the mutated bytes: three FLT words
+    // moved by N, five unchanged, player form length updated.
+    for (int i = 0; i < 8; i++) {
+        const uint32_t after =
+            readLeU32(mutated.data() + fltOffset + (size_t)i * 4);
+        const bool moved = (i == 0 || i == 1 || i == 4);
+        const uint32_t expected = moved ? st.flt[i] + (uint32_t)N : st.flt[i];
+        if (after != expected) {
+            err = "verification failed, File Location Table value was not "
+                  "updated as expected";
+            return false;
+        }
+    }
+    if (readLengthField(mutated.data() + pf.lengthFieldOffset,
+                        pf.lengthFieldSize) != newLen) {
+        err = "verification failed, player form length was not updated";
+        return false;
+    }
+
+    // (d) Full structural walk on a fresh parse of the mutated bytes.
+    SaveEditor after;
+    if (!after.load(mutated, err)) {
+        err = "verification failed, the mutated save no longer parses: " + err;
+        return false;
+    }
+    StructureInfo stAfter;
+    if (!inspectStructure(mutated, after.fltOffset(), after.inventoryFirstItem(),
+                          after.inventoryEndItem(), stAfter, err)) {
+        err = "verification failed, mutated structure walk: " + err;
+        return false;
+    }
+    {
+        const ChangeFormInfo& pfAfter = stAfter.forms[stAfter.playerFormIndex];
+        const ChangeFormInfo& pfBefore = st.forms[st.playerFormIndex];
+        if (stAfter.playerFormIndex != st.playerFormIndex ||
+            pfAfter.dataLength != newLen ||
+            pfAfter.lengthSelector != pfBefore.lengthSelector ||
+            pfAfter.lengthFieldOffset != pfBefore.lengthFieldOffset) {
+            err = "verification failed, player form length, selector or "
+                  "field offset changed shape";
+            return false;
+        }
+    }
+
+    // (e) Header, load order, character values and the FormID table
+    // are all unchanged.
+    if (after.name != before.name || after.location != before.location ||
+        after.karma != before.karma || after.playtime != before.playtime ||
+        after.level != before.level ||
+        after.loadOrder() != before.loadOrder() ||
+        after.formidTable() != before.formidTable()) {
+        err = "verification failed, header, load order or FormID table "
+              "changed";
+        return false;
+    }
+    {
+        bool same = true;
+        for (int i = 0; i < 7; i++)
+            if (after.special[i] != before.special[i]) same = false;
+        for (int i = 0; i < 13; i++)
+            if (!f32BitsEq(after.skills[i], before.skills[i])) same = false;
+        const float afterStats[15] = {
+            after.xp,        after.carryWeight, after.health,
+            after.actionPoints, after.damageResist, after.radResist,
+            after.karmaValue, after.crit,       after.speed,
+            after.reload,    after.throwDist,   after.playerSize,
+            after.h2o,       after.sleep,       after.damageTol};
+        const float beforeStats[15] = {
+            before.xp,        before.carryWeight, before.health,
+            before.actionPoints, before.damageResist, before.radResist,
+            before.karmaValue, before.crit,       before.speed,
+            before.reload,    before.throwDist,   before.playerSize,
+            before.h2o,       before.sleep,       before.damageTol};
+        for (int i = 0; i < 15; i++)
+            if (!f32BitsEq(afterStats[i], beforeStats[i])) same = false;
+        if (!same) {
+            err = "verification failed, character values changed";
+            return false;
+        }
+    }
+
+    // (f) Inventory re-parse: every pre-existing record identical, and
+    // the last record is the new item.
+    if (!after.inventoryOk()) {
+        err = "verification failed, mutated inventory did not parse";
+        return false;
+    }
+    if (after.inventory().size() != before.inventory().size() + 1) {
+        err = "verification failed, inventory count did not grow by one";
+        return false;
+    }
+    for (size_t i = 0; i < before.inventory().size(); i++) {
+        const InvItem& bItem = before.inventory()[i];
+        const InvItem& aItem = after.inventory()[i];
+        if (aItem.fid != bItem.fid || aItem.sid != bItem.sid ||
+            aItem.qty != bItem.qty ||
+            aItem.hasCondition != bItem.hasCondition ||
+            (aItem.hasCondition && !f32BitsEq(aItem.condition, bItem.condition))) {
+            err = "verification failed, a pre-existing inventory record "
+                  "changed";
+            return false;
+        }
+        const size_t expectedOffset =
+            bItem.recordOffset >= insertionPoint
+                ? bItem.recordOffset + (size_t)N
+                : bItem.recordOffset;
+        if (aItem.recordOffset != expectedOffset) {
+            err = "verification failed, a pre-existing inventory record "
+                  "moved unexpectedly";
+            return false;
+        }
+        if (!std::equal(mutated.begin() + (ptrdiff_t)aItem.recordOffset,
+                        mutated.begin() + (ptrdiff_t)(aItem.recordOffset +
+                                                      bItem.recordLength),
+                        beforeBytes.begin() + (ptrdiff_t)bItem.recordOffset)) {
+            err = "verification failed, a pre-existing inventory record's "
+                  "bytes changed";
+            return false;
+        }
+    }
+    {
+        const InvItem& last = after.inventory().back();
+        if (last.fid != fid || last.sid != sid || last.qty != 1 ||
+            last.hasCondition) {
+            err = "verification failed, the last inventory record is not "
+                  "the new item";
+            return false;
+        }
+        if (!std::equal(mutated.begin() + (ptrdiff_t)last.recordOffset,
+                        mutated.begin() + (ptrdiff_t)(last.recordOffset +
+                                                      record.size()),
+                        record.begin())) {
+            err = "verification failed, the new record bytes do not match "
+                  "the built record";
+            return false;
+        }
+    }
+
+    // Commit: adopt the re-parsed mutated save wholesale. Its decoded
+    // fields were just proven equal to the pre-insertion values.
+    *this = after;
+    err.clear();
+    return true;
 }
 
 }  // namespace fnv

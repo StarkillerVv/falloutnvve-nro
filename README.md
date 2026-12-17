@@ -39,9 +39,21 @@ editing.
 - Player size, H2O, sleep
 - Inventory item quantities, including bottle caps
 - Item condition, where the save records it
+- Adding an item to the inventory, from the "Add an item" row
 
 Character level, name and load order are not editable, the same as the
 desktop editor.
+
+Adding an item has the same limits as the web editor's insertion.
+Only simple consumables (database type ALCH) can be added, and only
+ones already registered in the save's own FormID table: no new FormID
+entries are ever created. The item must not already be in the
+inventory, and the inventory must contain a simple consumable record
+the new record can be cloned from. One item is added at a time, at
+quantity 1, at the end of the inventory; raise its quantity with the
+normal quantity editing afterwards. The list in the editor shows
+exactly the items eligible for the loaded save, and says why when
+none are.
 
 One exception, also the same as the desktop editor: if a save's SPECIAL
 values are outside the normal 1 to 10 range, SPECIAL editing is locked
@@ -53,8 +65,11 @@ Before writing, the original save is copied next to itself as
 `<name>.bak`. If earlier backups exist, the next names are `.bak1`,
 `.bak2`, and so on.
 
-The edited save keeps the exact same file size. If anything fails to
-parse, nothing is written.
+The edited save keeps the exact same file size, except that each
+added item grows it by the 11 bytes of the new record. Adding an item
+runs a full verification of the grown save before anything is
+committed, and a failed check leaves the save untouched. If anything
+fails to parse, nothing is written.
 
 ## Controls
 

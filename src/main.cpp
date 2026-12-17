@@ -198,7 +198,16 @@ std::string formatInt(float v) {
 
 // ------------------------------------------------------------------- rows
 
-enum class RowKind { Header, Special, Skill, Stat, Inventory, Save, Discard };
+enum class RowKind {
+    Header,
+    Special,
+    Skill,
+    Stat,
+    Inventory,
+    AddItem,
+    Save,
+    Discard
+};
 
 struct Row {
     RowKind kind;
@@ -268,6 +277,10 @@ std::vector<Row> buildRows(fnv::SaveEditor& ed) {
             r.index = static_cast<int>(i);
             rows.push_back(r);
         }
+        Row r;
+        r.kind = RowKind::AddItem;
+        r.label = "Add an item";
+        rows.push_back(r);
     }
     {
         Row r;
@@ -288,6 +301,7 @@ std::string rowText(const Row& r, const fnv::SaveEditor& ed, bool invConditionMo
     char buf[256];
     switch (r.kind) {
         case RowKind::Header:
+        case RowKind::AddItem:
         case RowKind::Save:
         case RowKind::Discard:
             return r.label;
@@ -478,6 +492,115 @@ ConfirmResult runConfirm(PadState& pad, fnv::SaveEditor& ed,
     return ConfirmResult::BackToEdit;
 }
 
+// ------------------------------------------------------------- add an item
+
+enum class AddItemResult { Cancelled, Inserted };
+
+// The add-item flow, mirroring the web editor: list only the items the
+// core reports as eligible for this save (with the reason shown when
+// none are), pick one, confirm, and land back on the edit menu with
+// the new row present. Pending field edits are materialized with
+// applyEdits() first, the same scratch-save step the web flow takes,
+// because insertion re-derives everything from the byte image. The
+// file itself is still written only through the normal save path, so
+// the backup-first behaviour is unchanged.
+AddItemResult runAddItem(PadState& pad, fnv::SaveEditor& ed) {
+    const std::vector<fnv::InsertableItem> items = ed.insertableItems();
+    if (items.empty()) {
+        showMessage("No items can be added to this save.",
+                    ed.insertableItemsNote());
+        return AddItemResult::Cancelled;
+    }
+
+    int sel = 0;
+    int top = 0;
+    DirectionRepeat repeat;
+    bool dirty = true;
+    while (appletMainLoop()) {
+        padUpdate(&pad);
+        uint64_t down = padGetButtonsDown(&pad);
+        uint64_t held = padGetButtons(&pad);
+        uint64_t dirs = repeat.poll(down, held);
+
+        if (down & HidNpadButton_B) return AddItemResult::Cancelled;
+        if (down & HidNpadButton_A) {
+            const fnv::InsertableItem pick = items[static_cast<size_t>(sel)];
+
+            // Confirm screen.
+            bool confirmed = false;
+            bool decided = false;
+            bool cd = true;
+            while (appletMainLoop() && !decided) {
+                padUpdate(&pad);
+                uint64_t cdown = padGetButtonsDown(&pad);
+                if (cdown & HidNpadButton_B) decided = true;
+                if (cdown & HidNpadButton_A) {
+                    confirmed = true;
+                    decided = true;
+                }
+                if (cd) {
+                    std::string text;
+                    text += "FalloutNV VE - FNV-NX raw save editor\n";
+                    text += "Experimental. A backup is made before every save.\n\n";
+                    text += "Add this item to the inventory?\n";
+                    text += "  " + pick.name + "  x1\n\n";
+                    text += "Only simple consumables already registered in\n";
+                    text += "this save can be added. The file is written when\n";
+                    text += "you save from the edit menu, as usual.\n\n";
+                    text += "A: add  B: back\n";
+                    drawScreen(text);
+                    cd = false;
+                }
+                svcSleepThread(10000000ULL);  // 10 ms
+            }
+            if (!confirmed) {
+                dirty = true;
+                continue;
+            }
+
+            ed.applyEdits();
+            std::string err;
+            if (!ed.insertItem(pick.fid, err)) {
+                showMessage("Adding the item failed.", err);
+                return AddItemResult::Cancelled;
+            }
+            showMessage("Added " + pick.name + ".",
+                        "It is at the end of the inventory list.");
+            return AddItemResult::Inserted;
+        }
+        if ((dirs & HidNpadButton_Up) && sel > 0) {
+            sel--;
+            dirty = true;
+        }
+        if ((dirs & HidNpadButton_Down) &&
+            sel + 1 < static_cast<int>(items.size())) {
+            sel++;
+            dirty = true;
+        }
+        if (sel < top) top = sel;
+        if (sel >= top + kPickerVisible) top = sel - kPickerVisible + 1;
+
+        if (dirty) {
+            std::string text;
+            text += "FalloutNV VE - FNV-NX raw save editor\n";
+            text += "Experimental. A backup is made before every save.\n\n";
+            text += "Add an item (simple consumables only):\n";
+            int end = std::min(static_cast<int>(items.size()),
+                               top + kPickerVisible);
+            for (int i = top; i < end; i++) {
+                text += (i == sel ? "> " : "  ");
+                text += items[static_cast<size_t>(i)].name;
+                text += "\n";
+            }
+            text += "\nD-Pad: select  A: choose  B: back\n";
+            drawScreen(text);
+            dirty = false;
+        }
+        svcSleepThread(10000000ULL);  // 10 ms
+    }
+    return AddItemResult::Cancelled;
+}
+
 // ---------------------------------------------------------------- edit menu
 
 enum class EditResult { BackToPicker, ExitApp };
@@ -551,6 +674,19 @@ EditResult runEdit(PadState& pad, fnv::SaveEditor& ed, const std::string& path,
             if (row.kind == RowKind::Save) {
                 ConfirmResult res = runConfirm(pad, ed, path, originalBytes);
                 if (res == ConfirmResult::Saved) return EditResult::BackToPicker;
+                dirty = true;
+            }
+            if (row.kind == RowKind::AddItem) {
+                if (runAddItem(pad, ed) == AddItemResult::Inserted) {
+                    // The inventory grew: rebuild the rows so the new
+                    // item shows at the end of the list.
+                    rows = buildRows(ed);
+                    if (sel >= static_cast<int>(rows.size()))
+                        sel = static_cast<int>(rows.size()) - 1;
+                    if (sel < 0) sel = 0;
+                    if (rows[static_cast<size_t>(sel)].kind == RowKind::Header)
+                        moveSelection(1);
+                }
                 dirty = true;
             }
         }

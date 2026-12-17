@@ -437,6 +437,221 @@ void testNoWriteOnFailure(const std::vector<uint8_t>& fixture) {
     }
 }
 
+// --------------------------------------------------------------- test 10
+
+uint32_t readU32At(const std::vector<uint8_t>& d, size_t off) {
+    return (uint32_t)d[off] | ((uint32_t)d[off + 1] << 8) |
+           ((uint32_t)d[off + 2] << 16) | ((uint32_t)d[off + 3] << 24);
+}
+
+uint32_t readU16At(const std::vector<uint8_t>& d, size_t off) {
+    return (uint32_t)d[off] | ((uint32_t)d[off + 1] << 8);
+}
+
+// Fixture landmarks for the insertion ledger (from the insertion
+// research: FLT at 442601, player change form length field at 446351,
+// inventory end at 447902). These live in the tests only; the core
+// locates everything structurally.
+constexpr size_t kFltOffset = 442601;
+constexpr size_t kPlayerFormLenField = 446351;
+constexpr size_t kInventoryEnd = 447902;
+constexpr uint32_t kNukaColaFid = 0x0001519Eu;
+constexpr uint32_t kBananaYuccaFid = 0x000EACA4u;
+
+void testInsertionEligibility(const std::vector<uint8_t>& fixture) {
+    fnv::SaveEditor ed;
+    if (!loadOk(ed, fixture)) return;
+    CHECK_MSG(ed.inventoryOk(), ed.inventoryError());
+
+    // The web suite's count on this fixture: 21 eligible items.
+    const std::vector<fnv::InsertableItem> list = ed.insertableItems();
+    CHECK(list.size() == 21);
+    CHECK(ed.insertableItemsNote().empty());
+
+    // Nuka-Cola is eligible, with the SID the research recorded.
+    const fnv::InsertableItem* nuka = nullptr;
+    for (const fnv::InsertableItem& e : list)
+        if (e.fid == kNukaColaFid) nuka = &e;
+    CHECK(nuka != nullptr);
+    if (nuka) {
+        CHECK(nuka->sid == 6466);
+        CHECK(nuka->name == "Nuka-Cola");
+    }
+
+    // Sorted by name, no duplicates, none already in the inventory.
+    for (size_t i = 1; i < list.size(); i++)
+        CHECK(list[i - 1].fid != list[i].fid);
+    for (const fnv::InsertableItem& e : list)
+        CHECK(findItem(ed, e.fid) == nullptr);
+}
+
+void testInsertionNukaCola(const std::vector<uint8_t>& fixture) {
+    fnv::SaveEditor before;
+    if (!loadOk(before, fixture)) return;
+
+    fnv::SaveEditor ed;
+    if (!loadOk(ed, fixture)) return;
+    std::string err;
+    CHECK_MSG(ed.insertItem(kNukaColaFid, err), err);
+    CHECK(err.empty());
+
+    // Size delta equals the record length; inventory grew by one.
+    CHECK(ed.bytes().size() == fixture.size() + 11);
+    CHECK(ed.inventory().size() == 26);
+
+    // The new item enumerates last, quantity 1, no condition, and its
+    // record bytes are the normative ones from the research.
+    const fnv::InvItem& last = ed.inventory().back();
+    CHECK(last.fid == kNukaColaFid);
+    CHECK(last.sid == 6466);
+    CHECK(last.qty == 1);
+    CHECK(!last.hasCondition);
+    CHECK(last.recordOffset == kInventoryEnd);
+    const uint8_t expectRec[11] = {0x7C, 0x00, 0x19, 0x42, 0x7C, 0x01,
+                                   0x00, 0x00, 0x00, 0x7C, 0x00};
+    CHECK(last.recordOffset + 11 <= ed.bytes().size());
+    if (last.recordOffset + 11 <= ed.bytes().size())
+        CHECK(std::memcmp(ed.bytes().data() + last.recordOffset, expectRec,
+                          11) == 0);
+
+    // Ledger: FLT words 0, 1 and 4 grew by 11; the other five are
+    // unchanged. Player form stored length 4716 -> 4727.
+    for (int i = 0; i < 8; i++) {
+        const uint32_t b = readU32At(fixture, kFltOffset + (size_t)i * 4);
+        const uint32_t a = readU32At(ed.bytes(), kFltOffset + (size_t)i * 4);
+        if (i == 0 || i == 1 || i == 4)
+            CHECK(a == b + 11);
+        else
+            CHECK(a == b);
+    }
+    CHECK(readU16At(fixture, kPlayerFormLenField) == 4716);
+    CHECK(readU16At(ed.bytes(), kPlayerFormLenField) == 4727);
+
+    // Every pre-existing record is identical and unmoved (all records
+    // sit before the insertion point).
+    CHECK(before.inventory().size() == 25);
+    for (size_t i = 0; i < before.inventory().size(); i++) {
+        const fnv::InvItem& b = before.inventory()[i];
+        const fnv::InvItem& a = ed.inventory()[i];
+        CHECK(a.fid == b.fid);
+        CHECK(a.sid == b.sid);
+        CHECK(a.qty == b.qty);
+        CHECK(a.hasCondition == b.hasCondition);
+        CHECK(a.recordOffset == b.recordOffset);
+    }
+
+    // Character state survived the splice.
+    CHECK(ed.name == before.name);
+    CHECK(ed.level == before.level);
+    CHECK(floatBits(ed.xp) == floatBits(before.xp));
+
+    // The input fixture itself is untouched, and a fresh editor on it
+    // still sees the original 25 items.
+    fnv::SaveEditor fresh;
+    if (!loadOk(fresh, fixture)) return;
+    CHECK(fresh.inventory().size() == 25);
+    CHECK(fresh.bytes() == fixture);
+}
+
+void testInsertionDouble(const std::vector<uint8_t>& fixture) {
+    fnv::SaveEditor ed;
+    if (!loadOk(ed, fixture)) return;
+    std::string err;
+    CHECK_MSG(ed.insertItem(kBananaYuccaFid, err), err);
+    CHECK_MSG(ed.insertItem(kNukaColaFid, err), err);
+
+    CHECK(ed.bytes().size() == fixture.size() + 22);
+    CHECK(ed.inventory().size() == 27);
+    // Insertion order preserved at the end of the list.
+    CHECK(ed.inventory()[25].fid == kBananaYuccaFid);
+    CHECK(ed.inventory()[26].fid == kNukaColaFid);
+    CHECK(ed.inventory()[25].qty == 1);
+    CHECK(ed.inventory()[26].qty == 1);
+
+    // Ledger moved by 22 in total.
+    for (int i = 0; i < 8; i++) {
+        const uint32_t b = readU32At(fixture, kFltOffset + (size_t)i * 4);
+        const uint32_t a = readU32At(ed.bytes(), kFltOffset + (size_t)i * 4);
+        if (i == 0 || i == 1 || i == 4)
+            CHECK(a == b + 22);
+        else
+            CHECK(a == b);
+    }
+    CHECK(readU16At(ed.bytes(), kPlayerFormLenField) == 4716 + 22);
+
+    // A third insertion of either item is now a duplicate and refuses.
+    CHECK(!ed.insertItem(kNukaColaFid, err));
+    CHECK(!err.empty());
+    CHECK(ed.bytes().size() == fixture.size() + 22);
+}
+
+void expectInsertRefused(const std::vector<uint8_t>& bytes, uint32_t fid,
+                         const char* what) {
+    fnv::SaveEditor ed;
+    if (!loadOk(ed, bytes)) return;
+    const std::vector<uint8_t> snapshot = ed.bytes();
+    std::string err;
+    CHECK_MSG(!ed.insertItem(fid, err), what);
+    CHECK_MSG(!err.empty(), what);
+    CHECK_MSG(ed.bytes() == snapshot, what);
+}
+
+void testInsertionNegatives(const std::vector<uint8_t>& fixture) {
+    // ALCH in the database but not registered in this save's FormID
+    // table (Weapon Repair Kit, the ALCH entry).
+    expectInsertRefused(fixture, 0x00140A68u, "absent-from-table ALCH");
+    // In the table but the wrong type: WEAP Multiplas Rifle.
+    expectInsertRefused(fixture, 0x00121168u, "in-table WEAP");
+    // In the table but the wrong type: ARMO Desperado Cowboy Hat.
+    expectInsertRefused(fixture, 0x000E2DD0u, "in-table ARMO");
+    // Already in the inventory: Stimpak.
+    expectInsertRefused(fixture, 0x00015169u, "duplicate Stimpak");
+    // Not in the database at all.
+    expectInsertRefused(fixture, 0xDEADBEEFu, "unknown FormID");
+
+    // An editor that never loaded refuses and stays empty.
+    {
+        fnv::SaveEditor ed;
+        std::string err;
+        CHECK(!ed.insertItem(kNukaColaFid, err));
+        CHECK(!err.empty());
+        CHECK(ed.bytes().empty());
+    }
+
+    // Broken structure: the FLT changeForms word zeroed. The stat and
+    // inventory parses still succeed, but the structural walk cannot,
+    // so insertion must refuse and leave the bytes untouched.
+    {
+        std::vector<uint8_t> broken = fixture;
+        std::memset(broken.data() + kFltOffset + 12, 0, 4);
+        fnv::SaveEditor ed;
+        if (loadOk(ed, broken)) {
+            CHECK(ed.inventoryOk());
+            const std::vector<uint8_t> snapshot = ed.bytes();
+            std::string err;
+            CHECK(!ed.insertItem(kNukaColaFid, err));
+            CHECK(!err.empty());
+            CHECK(ed.bytes() == snapshot);
+        }
+    }
+
+    // Zeroed inventory region: the inventory parse fails, so insertion
+    // refuses and leaves the bytes untouched.
+    {
+        std::vector<uint8_t> zeroed = fixture;
+        std::memset(zeroed.data() + 447581, 0, kInventoryEnd - 447581);
+        fnv::SaveEditor ed;
+        if (loadOk(ed, zeroed)) {
+            CHECK(!ed.inventoryOk());
+            const std::vector<uint8_t> snapshot = ed.bytes();
+            std::string err;
+            CHECK(!ed.insertItem(kNukaColaFid, err));
+            CHECK(!err.empty());
+            CHECK(ed.bytes() == snapshot);
+        }
+    }
+}
+
 // ---------------------------------------------------------------- test 9
 
 void testFormidSizeOverflow(const std::vector<uint8_t>& fixture) {
@@ -486,6 +701,10 @@ int main(int argc, char** argv) {
     testRejection(fixture);
     testNoWriteOnFailure(fixture);
     testFormidSizeOverflow(fixture);
+    testInsertionEligibility(fixture);
+    testInsertionNukaCola(fixture);
+    testInsertionDouble(fixture);
+    testInsertionNegatives(fixture);
 
     std::printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures ? 1 : 0;
