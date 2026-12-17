@@ -9,6 +9,7 @@ LIBNX      := $(DEVKITPRO)/libnx
 PORTLIBS   := $(DEVKITPRO)/portlibs/switch
 TARGET     := FalloutNVVE
 BUILD      := build
+ICON       := icon.jpg
 
 ARCH       := -march=armv8-a+crc+crypto -mtune=cortex-a57 -mtp=soft -fPIE
 INCLUDES   := -I$(TOPDIR)/src \
@@ -34,8 +35,8 @@ DEPS    := $(OBJECTS:.o=.d)
 
 all: $(TARGET).nro
 
-$(TARGET).nro: $(TARGET).elf
-	$(ELF2NRO) $< $@
+$(TARGET).nro: $(TARGET).elf $(ICON)
+	$(ELF2NRO) $< $@ --icon=$(ICON)
 
 $(TARGET).elf: $(OBJECTS)
 	$(CXX) $(LDFLAGS) -o $@ $(OBJECTS) $(LIBS)
